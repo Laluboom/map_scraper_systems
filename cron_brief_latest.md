@@ -1,93 +1,93 @@
-# Daily brief — map_scraper_systems — 2026-11-06
+# Daily brief — map_scraper_systems — 2026-12-03
 
 ## What I looked at
 
-`git log --oneline -30` and `git log -5 --stat` first, then the whole scrape path end to end:
-`places_scraper.py`, `area_manager.py`, `billing_guard.py`, `models.py`, `db.py`, the `scrape`
-and `send` commands in `cli.py`, the `/scrape/*` and `/send/*` routes in `web_server.py`, the
-PyInstaller spec, `build-exe.yml`, all three test files, and `README.md`. I did **not** check it
-in a browser — the dashboard is a local FastAPI app rather than a Node frontend, and its
-dependencies aren't installed here (`import sqlalchemy` fails, no venv is checked in). Nothing
-I found needed a running server.
+`git log --oneline -30` and `git log -4 --stat` first, which settled the framing: **no
+product code has changed since `fac30b0` on 2026-09-22.** The only commits in ten weeks are
+three review-notes chores, each touching exactly the same four files this one does.
 
-## First, a correction to the last review
+Since the last four reviews had already walked the scrape path, I spent this one on the
+modules they covered least — `website_email_extractor.py`, `email_sender.py`, the send route
+in `web_server.py` — and on arithmetic nobody had done: `cities_us.txt` and
+`search_terms.txt` against `billing_guard.py`'s caps. I did **not** check it in a browser;
+the dashboard is a local FastAPI app rather than a Node frontend, its dependencies aren't
+installed here (`import sqlalchemy` fails, no venv checked in), and nothing I found needed a
+running server.
 
-The 2026-10-13 notes said the agent branch from September was "still an empty branch (zero
-commits ahead of `main`)." It wasn't. PR #1 merged as `fac30b0` on 2026-09-22 and the fix is
-live in `places_scraper.py`. Two consecutive reviews told you to redo work that was already
-done, and the TODO's task 2 still claimed the `REQUEST_DENIED` bug as unfixed. Dropped.
+## The finding that matters, and it is new
 
-## The finding that matters
+**`--all-us` has no reachable finish line, and the two clocks in this codebase are tuned
+against each other.**
 
-That merged fix closed **one of two** call sites, and the asymmetry is the whole bug.
+267 cities × 8 search terms = **2,136 areas**. Each area walks up to 60 places, one Place
+Details call apiece (`places_scraper.py:165-187`) — call it ~128,000 calls for a full pass.
+`billing_guard.py:25` caps Place Details at 10,000/month. So a full-US run exhausts the
+month's budget at roughly **area 167 of 2,136** — about city 21 of 267 — and one complete
+pass needs **~13 months** of free tier. `README.md:74-79` presents `scrape --all-us` as a
+single command, and the Scrape page offers it as a button.
 
-`_text_search_page` and `get_place_details` both raise `PlacesApiError` on a non-`OK` status
-now. But an exception out of `search_places()` lands on `places_scraper.py:160-162`, which does
-`continue` *before* `mark_done` — area correctly left unmarked. An exception out of
-`get_place_details` lands on `:185-187`, a **per-place** handler that prints `[skip]` and
-continues the inner loop. The loop then runs out, `saved` is still 0, and `:209` calls
-`mark_done(db, city, state, term, 0)` anyway.
+That alone is a documentation failure. What makes it a defect is the second clock:
+`billing_guard._month_key()` (`:47-48`) resets the counter on the **calendar month**, while
+`rescrape_days` is **30** (`config.ini.example:29`). Run the resume once a month — the
+obvious cadence, since that's when budget returns — and the first ~167 areas are always just
+*over* 30 days stale, so `is_done` (`area_manager.py:13-22`) returns `False` and the whole
+new budget goes into re-scraping cities 1-21. **The client never sees a trader from city 22
+onward, and nothing in the UI would ever tell them.** Two independently sensible constants,
+30 days and one calendar month, quietly multiply into a livelock.
 
-So: Text Search succeeds (one call), the key gets denied or Google's QPS limiter returns
-`OVER_QUERY_LIMIT`, all 20-60 Details calls fail individually, and the area goes into
-`scraped_areas` as "done, 0 results." `ScrapedArea` (`models.py:48-53`) has no completeness
-field, so `result_count=0` is indistinguishable from a city that genuinely had no
-email-bearing businesses — you cannot detect this after the fact. `is_done`
-(`area_manager.py:13-22`) then skips that city×term for 30 days, which bites precisely in the
-mode the client uses for the 267-city run: Resume on the Scrape page.
-
-Two more `mark_done` calls have the same defect and are deliberate: `:168` (cancel) and `:183`
-(billing limit) both mark a partially-walked area as complete. Hit Cancel on place 3 of 60 and
-the other 57 are written off for a month.
-
-The fix is a local `area_failed` flag and deleting two `mark_done` calls — explicitly *not* a
-new column, because `db.py:32-34` is `create_all`, which creates missing tables but never adds
-columns, so a new `ScrapedArea` field would raise `no such column` on every client DB already
-in the field. The single test that would have caught this: patch `httpx.get` with a side-effect
-list — Text Search `OK`, Details 200 with `OVER_QUERY_LIMIT` — and assert `ScrapedArea` is
-empty. It's a six-line variation on the test `test_places_scraper.py:22` already has.
+This also retires an argument. Four reviews justified the `mark_done` bug with an exotic
+`OVER_QUERY_LIMIT` trip. It isn't exotic: the `BillingLimitError` branch at
+`places_scraper.py:181-184` calls `mark_done` on a half-walked area, and per the above that
+branch is the *expected monthly outcome* of the flagship mode. The most likely trigger of the
+longest-standing bug here is the application working as designed. Task 1 stops being
+theoretical.
 
 ## What else is proposed, and why
 
-**`cities_us.txt` still isn't in the release zip.** Fourth review, verified again today.
-`build-exe.yml` packages exactly four files and that one isn't among them; the spec bundles it
-to `_MEIPASS`, but `web_server.py:32` is the only `_MEIPASS` read site and it's for
-`templates/` only. So `--all-us` and Resume have never worked in any shipped build, and the
-Scrape page renders "0 / 0 city×term combinations searched" on every client machine. It
-survives because the dev path falls back to `Path(__file__).parent` — invisible unless you run
-a real build. A `Copy-Item` plus a CI assertion on the zip contents ends it permanently.
+**The opt-out doesn't exist.** `email_sender.py:95-99` sets Subject, From and To — no
+`List-Unsubscribe`. The body (`email_template.txt:30`) tells recipients to "reply with
+UNSUBSCRIBE in the subject line", and nothing in the repo reads a mailbox: no IMAP, no
+poller. Grepping every `.py`/`.html`/`.txt` for unsubscribe handling turns up exactly one
+writer of `Trader.unsubscribed` — the button at `web_server.py:228-237`, which
+`contacts.html:88` only renders once a contact is already `sent`. So the advertised opt-out
+runs entirely on a human noticing a reply in Gmail. This is cold commercial email to US
+companies at up to 200/day; an unhonoured opt-out is the CAN-SPAM provision with real
+penalties, and Gmail and Yahoo have required `List-Unsubscribe` from bulk senders since
+Feb 2024. Two headers, ~10 lines, and deliverability improves the same day — that's the
+quick win.
 
-**The daily send cap.** `_sent_today()` compares `EmailLog.created_at` against *local* midnight
-while rows are written naive-UTC. At UTC+5 that means the cap counts zero between local 00:00
-and 05:00, so a campaign started at 00:30 sends the entire pending list uncapped — and
-`cli.py send`, which `README.md:34` is what tells the client to run, has no cap at all.
-Gmail's ~500/day cutoff is an account suspension, not a soft failure.
+**The daily send cap and the CI gap** carry over unchanged and still deserve slots. The cap
+compares *local* midnight against naive-UTC rows (`web_server.py:150-157` vs `:538`), so at
+UTC+5 it counts zero between 00:00 and 05:00 PKT, and `cli.py send` — the path `README.md:34`
+tells the client to run — has no cap at all. Gmail's ~500/day ceiling is an account
+suspension. Meanwhile `build-exe.yml` fires only on version tags and only builds the exe, so
+the 13 tests have never run anywhere; I folded the five-review-old `cities_us.txt` packaging
+bug into that same task, because a CI assertion on the zip is what stops it recurring a
+sixth time.
 
-**Quick win** is two one-liners of docs-vs-code drift: the README still names the update
-manifest `version.json` in three places when the live constant is `Supplier_Scraper.json`
-(follow the README on the next release and the update channel silently 404s again), and
-`scrape --resume` on its own exits with "Specify --city or --all-us" despite `cli.py:9`
-documenting it as a standalone command.
-
-**Fifth** bundles the cost items: `rating` in `DETAILS_FIELDS` is the only top-tier-priced
-field, it drags every Place Details call into that tier, and `google_rating` is read exactly
-nowhere. `billing_guard`'s 10,000-calls/month free tier matches no Google pricing model that
-has ever existed, so a guard that promises "Stopping to avoid charges" currently lets the
-client onto their card.
+One thing I found and deliberately left off the list: `send_one` opens a new SMTP connection
+and does a full login for **every** recipient (`email_sender.py:101-112`), so a 200-email
+campaign is 200 TLS handshakes and 200 AUTH attempts — exactly the pattern Gmail flags as
+suspicious — and it re-reads `config.ini` twice per email. Hoisting one connection out of the
+loop is ~30 minutes. It didn't make the top five only because the cap bug hits the same
+account first.
 
 ## Health
 
-Honestly? The code is good. It's readable, the module boundaries make sense, `job_registry`
-and `billing_guard` are thoughtful, and the thing works end to end from source. Two problems:
-six weeks idle with a severe correctness hole open, and **no CI runs the tests** —
-`build-exe.yml` triggers only on version tags and only builds the exe. The test that shipped
-with the last fix has never been executed anywhere, by its own PR description. If you only do
-one thing beyond task 1, it's the ten-line `unittest discover` job on push; that's what stops
-the next half-fix from looking like a whole one.
+The code remains good: readable, sensibly bounded modules, `job_registry` and
+`billing_guard` both thoughtful, works end to end from source. But I want to be blunt about
+the pattern, because this is the fifth review and the first four produced no code.
 
-One decision outranks the whole list and I can't make it from here: the scraper is on Places
-API **legacy** (`places_scraper.py:26-27`), closed to new Cloud projects since 2025-03-01,
-while `cli.py:79,133` and `setup.html:42` all tell the client to create a new project and
-enable it. Two minutes in the Cloud console on a fresh project answers whether a second client
-can ever be onboarded. Worth doing before you touch anything else, and worth writing the answer
-down so review five isn't guessing.
+Tasks 1 and 5 have now been proposed five times. The honest read is that a ranked list isn't
+the bottleneck — nobody is picking the list up. If that's because attention moved elsewhere,
+this repo doesn't belong in `01_active_projects`, and saying so is more useful than a sixth
+list. If it is still active, the fix is to merge *one* task and let CI prove it, rather than
+to re-plan.
+
+And one decision still outranks everything: `places_scraper.py:26-27` is on the **legacy**
+Places API, closed to new Cloud projects since 2025-03-01, while `cli.py:79,133` and
+`setup.html:42` tell clients to create a new project and enable it. Today's build rests on
+one grandfathered key. Two minutes in the Cloud console on a fresh project decides whether
+the five tasks above are maintenance or a rewrite — and combined with the ~13-month ceiling,
+whether the scrape strategy needs rethinking rather than repairing. Write the answer into
+`TODO.md` so review six isn't guessing.
