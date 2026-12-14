@@ -2,26 +2,26 @@
 
 **Client:** Schion International (Pakistan). **Purpose:** find non-ferrous scrap traders via
 the Google Places API, score them, review locally, and email outreach over SMTP.
-**Status (2026-12-03):** shipping v1.0.2, **code frozen for 10 weeks.** Last product-code
-commit is `fac30b0` (2026-09-22, PR #1 — Places error statuses); everything since is review
-notes.
+**Status (2026-12-14):** shipping v1.0.2, **code frozen for 12 weeks.** Last product-code
+commit is `fac30b0` (2026-09-22, PR #1 — Places error statuses); all six commits since are
+review notes. Treat "active project" as aspirational until something lands.
 
 ## What actually ships
 
-Everything is in `standalone/`: a single PyInstaller `.exe` (or `python cli.py`) with a local
-SQLite DB and a FastAPI/Jinja dashboard on `127.0.0.1:8080`.
+Everything is in `standalone/` (~3,050 lines): a single PyInstaller `.exe` (or `python cli.py`)
+with a local SQLite DB and a FastAPI/Jinja dashboard on `127.0.0.1:8080`.
 
 | Layer | Reality |
 |---|---|
-| CLI | Click — `setup`, `serve`, `scrape`, `validate`, `send`, `status` (`cli.py`) |
-| Dashboard | FastAPI + Jinja2, server-rendered (`web_server.py`, `templates/`) |
+| CLI | Click — `setup`, `serve`, `scrape`, `validate`, `send`, `status` (`cli.py`, 434 ln) |
+| Dashboard | FastAPI + Jinja2, server-rendered (`web_server.py`, 801 ln, `templates/`) |
 | Scraping | Google Places **(legacy)** Text Search + Place Details via `httpx` (`places_scraper.py:26-27`) |
 | Email extraction | plain regex over raw HTML, **no BeautifulSoup** (`website_email_extractor.py`) |
 | Scoring | 3-layer keyword/place-type scoring, 0-100 (`keyword_classifier.py`) |
 | Email delivery | **SMTP** (`email_sender.py`) — SendGrid removed in `73762a0` |
-| Validation | Hunter.io → ZeroBounce, both optional; `True` if neither key is set |
-| Billing guard | monthly call counters in `call_counts.json` (`billing_guard.py`) |
-| Jobs | in-process threads with cancellation (`job_registry.py`) |
+| Validation | Hunter.io → ZeroBounce, both optional; `True` if neither key is set. **CLI only** — no web route |
+| Billing guard | monthly call counters in `call_counts.json`, 10k/month each (`billing_guard.py`) |
+| Jobs | in-process daemon threads with cooperative cancellation (`job_registry.py`) |
 | Config | `config.ini` (configparser, `interpolation=None`) — gitignored |
 
 `backend/` and `frontend/` are an **abandoned** Celery/Postgres/Scrapy/Selenium/React stack.
@@ -39,19 +39,19 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements_standalone.txt
 ```
 
 Needs Python 3 (3.14 works), a Google Places API key **with billing enabled**, and SMTP
-credentials — both entered on `/setup`. No venv is checked in and **no CI job runs the
-tests**, so assume the suite is unverified. `requirements_standalone.txt` still lists
-`beautifulsoup4` and `lxml`; nothing imports either.
+credentials — both entered on `/setup`. Deps are pinned, but `beautifulsoup4`/`lxml` are
+listed and imported by nothing. **No CI job runs the tests** and no venv is checked in, so
+assume the suite is unverified — it has never been executed anywhere.
 
 ## Data files (beside the exe / in `standalone/`)
 
 `supplier_scraper.db` · `config.ini` (secrets, never commit) · `call_counts.json` ·
 `email_template.txt` (body; subject is in config.ini) · `cities_us.txt` (267 lines, 13
 duplicates) · `supplier_scraper.log`. Frozen builds resolve all of these from
-`Path(sys.executable).parent` and only `templates/` from `sys._MEIPASS`
-(`web_server.py:32`) — so anything the app reads must be in the release **zip**, not just in
-the spec's `datas`. `db.py:32-34` is `create_all`: it creates missing tables but **never adds
-columns**, so any new model field breaks existing client DBs.
+`Path(sys.executable).parent` and only `templates/` from `sys._MEIPASS` (`web_server.py:31-34`)
+— so anything the app reads must be in the release **zip**, not just in the spec's `datas`.
+`db.py:32-34` is `create_all`: it creates missing **tables** but never adds **columns**, so a
+new model field breaks existing client DBs while a new table is safe.
 
 ## Releasing
 
@@ -59,40 +59,39 @@ Bump `standalone/version.py` → commit → `git tag vX.Y.Z` → push tags → A
 → upload it → edit the public Gist. Manifest filename is **`Supplier_Scraper.json`**
 (`update_checker.py:15`); root README still says `version.json` in three places and is wrong.
 `update_checker.py:47-48` swallows every exception, so a wrong filename 404s silently. The
-banner appears only on next app start — the check runs once at import
-(`web_server.py:124-130`).
+banner appears only on next app start — the check runs once at import (`web_server.py:124-130`).
 
 ## Current state of play
 
-Works end to end *from source*: scrape → review → send, plus job cancellation, CSV export, DB
-backup, duplicate detection, a daily send cap (web only), unsubscribe flagging, update banner.
-Five things undercut that:
+Works end to end *from source*: scrape → review → validate → send, plus job cancellation, CSV
+export, DB backup, duplicate detection, a daily send cap (web only), unsubscribe flagging,
+update banner. Five things undercut that, ranked in `TODO.md`:
 
-1. **`--all-us` has no reachable finish line.** 267 cities × 8 terms = 2,136 areas ≈ 128,000
-   Place Details calls against `billing_guard`'s 10,000/month cap — ~13 months per pass. And
-   the counter resets per calendar month while `rescrape_days` is 30, so a monthly resume
-   re-scrapes the same first ~21 cities forever.
-2. PR #1 fixed non-`OK` Places statuses on the Text Search path only. `mark_done` still runs
-   on cancel (`places_scraper.py:168`), on billing stop (`:183`) and after per-place Details
-   failures (`:209`), recording half-scraped areas as "done, 0 results."
-3. The release zip has never contained `cities_us.txt` (`build-exe.yml:38-41`, four files
-   only), so `--all-us`/Resume fail on every client machine. Dev runs are unaffected, which
-   is why it has survived five reviews.
-4. The daily send cap is off between local 00:00 and 05:00 PKT (`_sent_today()` compares local
-   midnight to naive-UTC rows, `web_server.py:150-157` vs `:538`), and `cli.py send` has no
-   cap at all.
-5. The scraper targets the **legacy** Places API, closed to new Cloud projects since
-   2025-03-01, while `cli.py:79,133` and `setup.html:42` tell clients to create a new project
-   and enable it. Today's build depends on one grandfathered key.
+1. **A failed Hunter.io call writes off contacts permanently.** `validator.py:18-24` never
+   calls `raise_for_status()`; a 401 or quota 402 yields `result=""` → returns `False` →
+   `email_valid=False`, and the send filters exclude it while `cli.py:293-294` only re-checks
+   `NULL` rows. There is no re-validate route anywhere. Hunter's free tier is ~25-50/month
+   against an uncached full-table pass, so a 200-contact list loses contacts 26-200 silently.
+2. **`--all-us` has no reachable finish line.** 2,136 areas ≈ 128,000 Place Details calls vs a
+   10,000/month cap. "Scrape All US" passes `rescrape_days=0` (`web_server.py:685`) so it
+   restarts at area 1 every time; Resume's 30-day window collides with the calendar-month
+   counter reset. Neither mode advances past ~city 21.
+3. **Nothing remembers a dead place.** Only email-bearing places get a `google_place_id` row
+   (`places_scraper.py:195-197`, `:90-95`), so every repeat re-pays a Details call plus up to
+   six website fetches for places already rejected.
+4. **`mark_done` runs on cancel (`places_scraper.py:168`), on billing stop (`:183`) and after
+   per-place Details failures (`:209`)**, recording half-scraped areas as "done, 0 results".
+5. **The release zip has never contained `cities_us.txt`** (`build-exe.yml:38-41`, four files
+   only), so `--all-us`/Resume fail and the Scrape page reads "0 / 0 combinations" on every
+   client machine. Dev runs are unaffected, which is why it survived six reviews.
 
-Compliance note: outgoing mail carries no `List-Unsubscribe` header
-(`email_sender.py:95-99`), and the body's "reply with UNSUBSCRIBE" instruction is honoured
-only by a human clicking `web_server.py:228`. Nothing reads a mailbox.
-
-Fix order in `TODO.md`.
+Also: no `List-Unsubscribe` header (`email_sender.py:95-99`) on cold commercial mail at
+200/day; the daily cap is off 00:00-05:00 PKT and absent from `cli.py send`; the scraper
+targets the **legacy** Places API, closed to new Cloud projects since 2025-03-01, so the whole
+thing rides one grandfathered key.
 
 Tests: 13 in `standalone/tests/` — 8 in `test_core.py` (scoring, email extraction, resume
-window, template substitution), 4 in `test_job_registry.py` (job lifecycle), 1 in
-`test_places_scraper.py` (`REQUEST_DENIED` on Text Search). Nothing covers `billing_guard`,
-`email_sender.send_one`, `update_checker`, the daily cap, the Place Details failure path, or
-any HTTP route.
+window, template substitution), 4 in `test_job_registry.py` (lifecycle), 1 in
+`test_places_scraper.py` (`REQUEST_DENIED` on Text Search). Nothing covers `validator`,
+`billing_guard`, `email_sender.send_one`, `update_checker`, the daily cap, the Place Details
+failure path, or any HTTP route.

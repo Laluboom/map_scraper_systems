@@ -1,60 +1,116 @@
 {
-  "date": "2026-12-03",
+  "date": "2026-12-14",
   "tier": "01_active_projects",
   "selected_by": "daily routine, weighted random",
   "files_inspected": [
+    "TODO.md",
+    "REFERENCE.md",
+    "TEST_RUN_OUTPUT.txt",
+    ".github/workflows/build-exe.yml",
     "standalone/places_scraper.py",
-    "standalone/area_manager.py",
+    "standalone/validator.py",
     "standalone/billing_guard.py",
+    "standalone/area_manager.py",
     "standalone/website_email_extractor.py",
-    "standalone/email_sender.py",
+    "standalone/db.py",
+    "standalone/models.py",
+    "standalone/job_registry.py",
     "standalone/web_server.py",
     "standalone/cli.py",
-    "standalone/models.py",
-    "standalone/db.py",
-    "standalone/cities_us.txt",
-    "standalone/search_terms.txt",
+    "standalone/email_sender.py",
     "standalone/config.ini.example",
-    "standalone/email_template.txt",
+    "standalone/requirements_standalone.txt",
+    "standalone/templates/scrape.html",
     "standalone/templates/contacts.html",
-    "standalone/tests/test_core.py",
-    "standalone/tests/test_places_scraper.py",
-    ".github/workflows/build-exe.yml",
-    "README.md",
-    "REFERENCE.md",
-    "TODO.md",
-    "last_run.json",
-    "cron_brief_latest.md"
+    "standalone/tests/test_places_scraper.py"
   ],
   "issues_confirmed": [
-    "NEW — standalone/billing_guard.py:25 caps Place Details at 10,000/month, but cities_us.txt (267 cities) x search_terms.txt (8 terms) = 2,136 areas at up to 60 Place Details calls each (places_scraper.py:165-187) is ~128,000 calls. A full --all-us run exhausts the month's budget around area 167 of 2,136 (~city 21 of 267); one complete pass needs ~13 months. README.md:74-79 documents `scrape --all-us` as a single command with no mention of a ceiling.",
-    "NEW — billing_guard.py:47-48 keys the counter by calendar month (datetime.utcnow().strftime('%Y-%m')) while rescrape_days is 30 (config.ini.example:29, area_manager.py:13-22). A once-a-month resume therefore finds the first ~167 areas just over 30 days stale, is_done returns False, and the entire monthly budget is spent re-scraping the same first ~21 cities. Cities past that point are never reached.",
-    "NEW — standalone/email_sender.py:95-99 sets only Subject/From/To; no List-Unsubscribe or List-Unsubscribe-Post header is ever added. email_template.txt:30 tells recipients to 'reply with UNSUBSCRIBE in the subject line', but no IMAP/mailbox reader exists anywhere in the repo (grep for unsub/opt_out over *.py, *.html, *.txt returns only the manual path). The sole writer of Trader.unsubscribed is the human-clicked button at web_server.py:228-237, rendered only when email_status == 'sent' (templates/contacts.html:88). Cold commercial mail to US companies at up to 200/day with an opt-out nobody processes.",
-    "NEW — standalone/email_sender.py:101-112 opens a fresh SMTP connection and performs a full login for every single recipient; called per-trader at web_server.py:516 and email_sender.py:122. At the default 20/min that is 20 TLS handshakes plus 20 AUTH attempts per minute. It also re-reads config.ini twice per email (:79-80 and :51-52 via load_template).",
-    "standalone/places_scraper.py:209 — after a Place Details failure is swallowed per-place by `except Exception: continue` at :185-187, the inner loop ends with saved==0 and mark_done() still runs. area_manager.py:13-22 then skips that city x term for rescrape_days (30). PR #1 (fac30b0) closed this on the Text Search path only, because run_places_scrape:160-162 does `continue` before mark_done.",
-    "standalone/places_scraper.py:183 — BillingLimitError mid-area calls mark_done(saved), writing off every place not yet processed. Combined with the first NEW finding above, this is the expected monthly outcome of a full-US run, not an edge case.",
-    "standalone/places_scraper.py:168 — cancelling mid-area calls mark_done(saved), the same write-off.",
-    "standalone/models.py:48-53 — ScrapedArea has only id/scraped_at/result_count, no completeness field, so result_count=0 from a failed area is indistinguishable from a legitimately empty city. standalone/db.py:32-34 uses create_all, which never adds columns, so adding one would raise `no such column` on existing client DBs.",
-    ".github/workflows/build-exe.yml:38-41 — Copy-Item covers only config.ini/README.md/SETUP_GUIDE.pdf and Compress-Archive lists exactly four files; cities_us.txt is absent. supplier_scraper.spec:15-16 bundles it into _MEIPASS, but web_server.py:32 is the only _MEIPASS read site and covers templates/ only, so cli.py:28, web_server.py:567 and :631 all read Path(sys.executable).parent / 'cities_us.txt' and find nothing.",
-    "standalone/web_server.py:150-157 — _sent_today() compares EmailLog.created_at against local midnight (datetime.combine(date.today(), min.time())), but rows are written naive-UTC at web_server.py:538 and cli.py:371. At UTC+5 the daily cap counts 0 between local 00:00 and 05:00, so the pre-flight check at :486 and the in-loop re-check at :513 both pass unconditionally.",
-    "standalone/cli.py:311-383 — the send command applies no daily cap at all: no _daily_cap(), no _sent_today(), only throttle pacing at cli.py:325 (default 30/min vs web_server.py:491's 20/min). README.md:34 instructs the client to use this path.",
-    ".github/workflows/build-exe.yml:3-5 — triggers only on v*.*.* tags and only builds the exe. No job runs the 13 tests in standalone/tests/. test_places_scraper.py from PR #1 has still never been executed anywhere; `import sqlalchemy` fails here and no venv is checked in.",
-    "standalone/places_scraper.py:28 — DETAILS_FIELDS includes `rating`, the only top-tier-priced field, dragging every Place Details call into that tier. google_rating is written at :111 and declared at models.py:33 but read nowhere.",
-    "standalone/billing_guard.py:4-9,24-25 — docstring and constants assert a flat 10,000 calls/month/endpoint free tier matching no Google pricing model that has existed; :60-63 nonetheless tells the client it is 'Stopping to avoid charges.' README.md:47 repeats the number.",
-    "standalone/billing_guard.py:64 — the counter increments inside _check_and_increment, i.e. before the HTTP request at places_scraper.py:44 and :71, so a timeout consumes budget.",
-    "standalone/requirements_standalone.txt:6-7 — pins beautifulsoup4==4.12.3 and lxml>=5.2.1; neither is imported anywhere in standalone/ (extraction is regex, website_email_extractor.py:8).",
-    "standalone/places_scraper.py:26-27 — targets the legacy Places API, closed to new Google Cloud projects since 2025-03-01, while cli.py:79,133 and templates/setup.html:42 instruct the client to create a new project and enable it.",
-    "No product-code commit since fac30b0 (2026-09-22). git log confirms the only commits in the last 10 weeks are the 2026-10-03, 2026-10-13 and 2026-11-06 review-notes chores, each touching exactly REFERENCE.md/TODO.md/cron_brief_latest.md/last_run.json."
+    {
+      "id": "validator-writes-off-contacts-on-api-error",
+      "new_this_round": true,
+      "severity": "high",
+      "where": "standalone/validator.py:18-24",
+      "detail": "No raise_for_status() and no distinction between 'API said no' and 'API did not answer'. On a 401 (bad key) or 402/429 (quota) the body has no data.result, so result == '' and '' in ('deliverable','risky') is False -> validate() returns False. The except at :25 never fires because an error response with a JSON body is not an exception.",
+      "consequence": "cli.py:301 writes email_valid=False; send queries filter Trader.email_valid.isnot(False) (web_server.py:501, cli.py:334); cli.py:293-294 only re-validates rows where email_valid == None; grep confirms no re-validate route exists in the web UI. The row is permanently unsendable short of hand-editing SQLite. Hunter.io free tier is ~25-50 verifications/month against an uncached full-table pass, so on a 200-contact list contacts 26-200 are written off in one run with no error surfaced anywhere."
+    },
+    {
+      "id": "no-negative-cache-for-emailless-places",
+      "new_this_round": true,
+      "severity": "high",
+      "where": "standalone/places_scraper.py:174, :195-197, :90-95; standalone/models.py:32",
+      "detail": "traders.google_place_id is the only record of a visited place_id and is written only by _save_trader, which is reached only when an email was found (:195-197 continues otherwise) and which also returns False without recording anything when the place_id or the email is already present (:90-95). Places with no discoverable email, and branch offices sharing an info@ address with a sibling already in the table, are therefore invisible to the dedupe check at :174 forever.",
+      "consequence": "Every repeat of an area re-pays one Place Details call plus up to six website fetches (website_email_extractor.py:72-86 = homepage + 5 SUBPAGES at 8s timeout each) for places the previous run already rejected. Most Places results for these queries have no site email, so the majority of each month's 10,000-call budget is spent re-rejecting known-dead places."
+    },
+    {
+      "id": "scrape-all-us-button-zeroes-the-resume-window",
+      "new_this_round": true,
+      "severity": "high",
+      "where": "standalone/web_server.py:685; standalone/area_manager.py:20-21; standalone/templates/scrape.html:65,71",
+      "detail": "mode=all passes rescrape_days=0, and is_done() treats 0 as 'never skip'. The UI text at scrape.html:71 states it: 'iterate all N city x term combinations from scratch'.",
+      "consequence": "267 cities x 8 terms = 2,136 areas, up to 60 Place Details each ~ 128,000 calls against billing_guard.py:25's 10,000/month cap -> the run dies near area 167 of 2,136 (city ~21 of 267). Clicking Scrape All US again next month restarts at area 1 and dies in the same 21 cities. Resume is the only advancing mode, and there billing_guard._month_key() (:47-48) resets on the calendar month while rescrape_days is 30 (config.ini.example:29), so a monthly resume finds the first ~167 areas just over 30 days stale and re-spends the budget on them. No dashboard button makes monotonic progress through the US."
+    },
+    {
+      "id": "mark-done-on-aborted-areas",
+      "new_this_round": false,
+      "carried_rounds": 6,
+      "severity": "high",
+      "where": "standalone/places_scraper.py:168, :183, :209",
+      "detail": "mark_done() records an area complete on cancel (:168), on BillingLimitError (:183) and as fall-through after per-place Place Details failures (:209). ScrapedArea (models.py:48-53) has no completeness column, so result_count=0 from an aborted area is indistinguishable from a city with no email-bearing businesses, and is_done (area_manager.py:13-22) skips it for rescrape_days (30).",
+      "consequence": "The likeliest trigger is the app working as designed: the BillingLimitError guard ships on purpose and fires on every full-US run (see scrape-all-us-button-zeroes-the-resume-window), and Cancel is a button on scrape.html:27. Cannot be fixed with a new column: db.py:32-34 is create_all, which adds missing tables but never columns, so a new field raises 'no such column' on every client DB in the field."
+    },
+    {
+      "id": "cities-us-txt-missing-from-release-zip",
+      "new_this_round": false,
+      "carried_rounds": 6,
+      "severity": "high",
+      "where": ".github/workflows/build-exe.yml:38-41",
+      "detail": "The packaging step copies exactly config.ini, README.md and SETUP_GUIDE.pdf, and Compress-Archive -Path names exactly four files. cities_us.txt is in neither. supplier_scraper.spec:15-16 bundles it into _MEIPASS, but web_server.py:31-34 is the only _MEIPASS read site and covers templates/ only; cli.py:28, web_server.py:566 and :627 all read Path(sys.executable).parent / 'cities_us.txt'.",
+      "consequence": "On every shipped build --all-us exits via cli.py:261, the Scrape All / Resume buttons bounce to 'No cities loaded' (web_server.py:667-668), and _scrape_page_ctx computes num_cities=0 so scrape.html:46 reads '0 / 0 combinations'. Survives review after review because the dev path falls back to Path(__file__).parent, where the file exists."
+    },
+    {
+      "id": "no-ci-runs-the-tests",
+      "new_this_round": false,
+      "carried_rounds": 6,
+      "severity": "medium",
+      "where": ".github/workflows/build-exe.yml:3-5",
+      "detail": "The only workflow triggers on v*.*.* tags and only builds the exe. Nothing runs the 13 tests in standalone/tests/. Re-verified this round: this sandbox has no sqlalchemy (python3 -c 'import sqlalchemy' fails), so test_places_scraper.py, which shipped with PR #1 in September, has still never been executed anywhere.",
+      "consequence": "A half-fix has looked like a whole fix for six reviews — PR #1 covered non-OK statuses on the Text Search path only and left the three mark_done sites untouched."
+    },
+    {
+      "id": "no-list-unsubscribe-header",
+      "new_this_round": false,
+      "carried_rounds": 3,
+      "severity": "medium",
+      "where": "standalone/email_sender.py:95-99",
+      "detail": "Only Subject/From/To are set. email_template.txt:30 tells recipients to reply with UNSUBSCRIBE, but nothing in the repo reads a mailbox; grep confirms the only writer of Trader.unsubscribed is the manual button at web_server.py:228-237, rendered by contacts.html only when email_status == 'sent'.",
+      "consequence": "Cold commercial email to US companies at 200/day with no machine-readable opt-out. Gmail and Yahoo have required List-Unsubscribe from bulk senders since Feb 2024."
+    },
+    {
+      "id": "daily-send-cap-timezone-and-cli-gap",
+      "new_this_round": false,
+      "carried_rounds": 3,
+      "severity": "medium",
+      "where": "standalone/web_server.py:151-159 vs :537; standalone/cli.py:311-384",
+      "detail": "_sent_today() compares EmailLog.created_at against local midnight (datetime.combine(date.today(), min.time())) while rows are written naive-UTC at web_server.py:537 and cli.py:373. At UTC+5 the cap counts 0 between local 00:00 and 05:00, so the pre-flight check at :486 and the in-loop re-check at :516 both pass unconditionally. Separately cli.py send applies no cap at all and throttles at 30/min vs the web path's 20.",
+      "consequence": "A campaign started at 00:30 PKT sends the entire pending list; the CLI path README.md:34 recommends has no ceiling under Gmail's ~500/day account limit."
+    },
+    {
+      "id": "stale-artifacts-and-dead-config",
+      "new_this_round": true,
+      "severity": "low",
+      "where": "TEST_RUN_OUTPUT.txt; standalone/config.ini.example:35-38; standalone/requirements_standalone.txt:6-7",
+      "detail": "TEST_RUN_OUTPUT.txt step 11 still shows 'SendGrid API key not configured' errors; SendGrid was removed in 73762a0. config.ini.example documents a [proxy] proxy_url setting that grep shows zero readers for. beautifulsoup4==4.12.3 and lxml>=5.2.1 are pinned and imported by nothing."
+    }
   ],
   "browser_checked": false,
-  "browser_note": "Not attempted. The dashboard is a local FastAPI/Jinja app, not a Node frontend, and its dependencies are not installed here (no venv checked in, `import sqlalchemy` fails). Every finding came from reading code; none needed a running server.",
+  "browser_note": "Not checked. standalone/ is server-rendered FastAPI/Jinja, not a Node frontend, and its deps (sqlalchemy, httpx, fastapi) are not importable in this sandbox; installing them into a venv needed an approval this unattended run could not get. Templates were read directly instead — scrape.html:46,65,71 is where the 0/0 combinations and 'from scratch' findings come from.",
   "proposed_tasks": [
-    "[BUG] Stop mark_done writing off half-scraped areas (places_scraper.py:168,183,209) plus the mocked OVER_QUERY_LIMIT-on-details test. Fifth review — but now justified by the billing guard firing by design rather than an exotic quota trip. ~45 min.",
-    "[DESIGN] Confront the --all-us ceiling: 2,136 areas vs 10,000 Place Details calls/month is ~13 months per pass, and rescrape_days=30 colliding with the calendar-month counter reset means a monthly resume re-scrapes the same first ~21 cities forever. Raise rescrape_days past the reset period and print the real ceiling pre-flight. ~45 min.",
-    "[QUICK WIN ~15min] Add List-Unsubscribe and List-Unsubscribe-Post headers in email_sender.py:95-99. The advertised opt-out is currently honoured only by a human noticing a reply and clicking web_server.py:228.",
-    "[BUG] Give both send paths one shared daily cap and fix the local-vs-UTC day window (web_server.py:150-157, cli.py:311-383). ~45 min.",
-    "[TEST] A push-triggered CI job running `unittest discover tests`, plus the cities_us.txt Copy-Item and a zip-contents assertion in build-exe.yml. Nothing has ever run this suite, which is why a half-fix has read as a whole fix for five reviews. ~45 min."
+    "1. [BUG] validator.py:18-24 — raise_for_status() and return None instead of False when the payload has no data.result, so a Hunter.io 401/quota does not permanently write off contacts (~30 min)",
+    "2. [QUICK WIN ~15min] build-exe.yml:38-41 — Copy-Item cities_us.txt into dist\\ and add it to Compress-Archive -Path, unbreaking --all-us and Resume on every client machine",
+    "3. [BUG] places_scraper.py:168,183,209 — local area_failed flag; stop recording aborted areas as done (~45 min)",
+    "4. [DESIGN] web_server.py:685 + places_scraper.py:174 — stop mode=all zeroing rescrape_days, raise rescrape_days past the month reset, record email-less place_ids, and print the real call ceiling before starting (~45 min)",
+    "5. [TEST] build-exe.yml — push-triggered job running `python -m unittest discover tests` plus an assertion on the release zip's file list (~45 min)"
   ],
-  "verdict": "Well-built, genuinely working product that has not been touched in 10 weeks, and the headline finding is structural rather than a bug: the flagship --all-us mode can never finish, because the free-tier cap and the 30-day resume window are tuned against each other so each month's budget re-scrapes the same first ~21 cities.",
-  "next_review": "2026-12-13"
+  "verdict": "Shipped and working from source, but six reviews and twelve weeks have passed without a single product-code commit, and the newly confirmed validator.py:18-24 bug silently and irreversibly marks contacts unsendable on any Hunter.io error — the repo needs a decision about whether anyone will maintain it more than it needs a seventh review.",
+  "next_review": "2026-12-24"
 }
