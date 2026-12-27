@@ -1,92 +1,84 @@
-# Daily brief — map_scraper_systems (2026-12-14)
+# Daily brief — map_scraper_systems (2026-12-27)
 
 ## What I looked at
 
-Six reviews in, I stopped re-litigating the known findings and went looking in the corners
-nobody had read: `validator.py`, `website_email_extractor.py`, `job_registry.py`, the
-`/scrape` and `/send` routes in `web_server.py`, `config.ini.example`, and `scrape.html`.
-I also re-verified every carried claim against the code rather than trusting the previous
-`TODO.md`. All of them still hold.
+Seventh review. `git log --oneline -30` confirms what the last six said: the newest
+product-code commit is still `fac30b0` (2026-09-22, PR #1), and every commit since is this
+routine's own review notes. Fourteen weeks.
 
-No browser check. `standalone/` is server-rendered FastAPI/Jinja rather than a Node frontend,
-and `sqlalchemy`/`httpx`/`fastapi` are not importable in this sandbox — creating a venv needed
-an approval an unattended run cannot get. I read the templates directly instead, which is
-where two of today's findings come from.
+Rather than re-verify the same five findings a seventh time, I read the send pipeline
+end to end — `email_sender.py`, both send loops (`web_server.py:474-551`, `cli.py:311-384`),
+`job_registry.py` — plus `validator.py`, `places_scraper.py`, `billing_guard.py`,
+`area_manager.py`, `website_email_extractor.py`, `keyword_classifier.py`, `models.py`,
+`db.py`, the build workflow and `tests/test_core.py`. I ran `python3 -m unittest discover
+tests`. **I did not check it in a browser** — the finding this round is in SMTP error
+handling, not markup, and there is no venv checked in.
 
-Context worth stating plainly first: the last product-code commit is `fac30b0`, 2026-09-22.
-Twelve weeks. Every commit since is a review note. Two of the five tasks below are on their
-sixth consecutive round.
+## What I found
 
-## The new finding, and it is the worst one yet
+**The send queue has the same self-destruct as the validator, and it is worse.** This is new;
+six reviews missed it.
 
-`validator.py:18-24` calls Hunter.io without `raise_for_status()` and with no distinction
-between "the API said this address is bad" and "the API did not answer". A 401 for a bad key
-or a 402/429 for quota comes back as JSON with no `data.result`, so `result` is `""`,
-`"" in ("deliverable", "risky")` is False, and the function returns **`False`**. The `except`
-at `:25` never fires — an error response carrying a JSON body is not an exception.
+`email_sender.send_one` returns one undifferentiated `{"success": False, "error": ...}`.
+`:89-90` returns it before touching the network when config is missing; `:101-115` wraps
+connect, `ehlo`, `starttls`, **`server.login`** and `sendmail` in a single `except Exception`.
+A revoked Gmail app password and "that mailbox does not exist" look identical to the caller.
 
-That `False` is terminal. `cli.py:301` writes it to `Trader.email_valid`; both send paths
-filter `Trader.email_valid.isnot(False)` (`web_server.py:501`, `cli.py:334`); and
-`cli.py:293-294` only ever re-validates rows where `email_valid == None`. I grepped for a
-re-validate route and there is none — validation is CLI-only, there is no web entry point at
-all. The only way back from a wrongly-invalidated contact is editing SQLite by hand.
+Both loops then do `new_status = "sent" if result["success"] else "bounced"`
+(`web_server.py:523`, `cli.py:359`). `bounced` is terminal: both send queries require
+`email_status == "pending"` (`web_server.py:499`, `cli.py:332`), and a repo-wide grep turns up
+exactly three writers of `email_status` — the unsubscribe handler and those two lines. Nothing
+resets `bounced` → `pending`, and `contacts.html:76` hides the controls once a contact is in
+that state, so there is no manual path either. Neither loop counts consecutive failures.
 
-This is not an edge case you have to engineer. Hunter.io's free tier is roughly 25-50
-verifications a month, `README.md:20` tells the client to get a key, and `cli.py validate`
-walks the entire unvalidated table in one pass with no caching. Run it on a 200-contact list
-and the first ~25 validate correctly while **contacts 26-200 are written off by a quota
-response**. The dashboard then cheerfully reports "Email-validated: 25" — `web_server.py:173`
-counts `== True` — and the Send page shows a shrunken ready-count with nothing anywhere
-explaining it. The fix is `raise_for_status()` plus returning `None` instead of `False` when
-the payload has no verdict, which leaves the row `NULL` so the next run retries it.
-`email_valid` is already `nullable=True`, so no schema change. Thirty minutes.
+So: Google invalidates the client's app password (it does this on any account password
+change), they press Send with 200 approved contacts queued, and twenty minutes later all 200
+are `bounced` with zero emails delivered. Those are the most expensive rows in the system —
+each cost a Place Details call, up to six website fetches, and a Hunter.io verification.
+The one place this should show up is already noise: `web_server.py:235` marks **unsubscribes**
+`bounced` too, so the dashboard's "Bounced" tile mixes three unrelated things.
 
-## The second new finding sharpens the old ceiling argument
+The fix is small. `smtplib` already raises distinct types — catch `SMTPAuthenticationError`,
+`SMTPConnectError` and `OSError` as fatal, leave `email_status` at `"pending"`, abort the run;
+let only `SMTPRecipientsRefused`/`SMTPSenderRefused` produce `bounced`. ~40 minutes.
 
-Previous reviews framed `--all-us` as "13 months per pass." Two things I confirmed today make
-that optimistic.
-
-First, nothing in the schema remembers a dead place. `traders.google_place_id` is the only
-record of a visited place_id, and `_save_trader` only runs when an email was found
-(`places_scraper.py:195-197` skips otherwise) — and even then returns `False` without
-recording anything if the place_id or the email already exists (`:90-95`). So every business
-with no site email, and every branch office sharing an `info@` with a sibling already in the
-table, is invisible to the dedupe check at `:174` forever. Each repeat of an area re-pays a
-Place Details call plus up to six website fetches (`website_email_extractor.py:72-86`:
-homepage plus five `SUBPAGES`, 8s timeout each) to re-reject a place the last run already
-rejected. Given how few Places results carry an email, that is most of the monthly budget.
-
-Second, the "Scrape All US" button *deliberately* turns off the resume window.
-`web_server.py:685` passes `rescrape_days if use_resume else 0`, and `area_manager.py:20-21`
-reads `0` as "never skip". `scrape.html:71` even advertises it: "iterate all N city × term
-combinations **from scratch**." So that button dies around area 167 of 2,136 on the billing
-cap, and clicking it again next month restarts at area 1 and dies in the same 21 cities.
-Resume is the only mode that advances, and there the 30-day `rescrape_days` collides with
-`billing_guard._month_key()`'s calendar-month reset, so a monthly resume re-scrapes the same
-first ~167 areas. **No button in the dashboard makes monotonic progress through the US.**
+Two smaller things worth recording. `send_one` opens a fresh connection, TLS handshake and
+`AUTH LOGIN` for *every* recipient and re-reads `config.ini` and the template from disk each
+time — 200 logins/day from one IP is exactly what Gmail throttles. And
+`/contacts/duplicates` pass 3 (`web_server.py:280-295`) is O(n²) `SequenceMatcher` on the
+request thread with no row cap: 2,000 contacts is ~2,000,000 ratio computations, which makes
+the page unusable at precisely the scale the scraper is aiming for.
 
 ## What I am proposing
 
-Ranked in `TODO.md`: (1) the validator fix, (2) the quick win — two lines in
-`build-exe.yml:38-41` to actually put `cities_us.txt` in the release zip, which unbreaks
-`--all-us` and Resume on every client machine for ten minutes of work, (3) the carried
-`mark_done`-on-aborted-areas bug, (4) the resume-window/negative-cache design task above,
-(5) the CI job that runs the 13 tests. I re-confirmed that last one the hard way: no
-`sqlalchemy` here, so `test_places_scraper.py` — shipped with PR #1 in September — has still
-never been executed anywhere. That is precisely why a Text-Search-only half-fix has read as a
-whole fix for six rounds.
+1. **[BUG]** Split SMTP transport/auth failures from real bounces — the finding above.
+2. **[BUG]** `raise_for_status()` in `validator.py` and return `None` rather than `False` on an
+   unanswered call. Same bug shape, carried from previous rounds, still unfixed.
+3. **[QUICK WIN]** Two lines in `build-exe.yml` to put `cities_us.txt` in the release zip.
+   Without it, "Scrape All US" and Resume have never worked on a client machine and the Scrape
+   page reads "0 / 0 combinations". Seventh round for this one.
+4. **[BUG]** Stop `mark_done` recording cancelled and billing-stopped areas as complete
+   (`places_scraper.py:168`, `:183`, `:209`).
+5. **[TEST]** A CI job that actually runs the tests. `unittest discover tests` here errors on
+   `sqlalchemy` and executes only 4 of 13 cases; `test_places_scraper.py` has never run
+   anywhere since it shipped in September. Tasks 1 and 2 are each a ten-line mock test that
+   only matters if something runs them.
 
-`List-Unsubscribe` and the daily-cap timezone bug lost their slots but are recorded as still
-true at the bottom of `TODO.md` with their line numbers; `List-Unsubscribe` was the quick win
-twice and never got picked up, which is its own data point.
+Dropped from the list: the `--all-us` arithmetic and the missing negative cache. Both are still
+real and are recorded under "Still true", but they need a product decision about what "scrape
+all US" is supposed to mean, not an hour of code.
 
-## The honest read
+## Verdict
 
-The code is competent and the product works from source. But twelve weeks of identical
-reviews is the finding. Two decisions outrank the whole list: whether a fresh Google Cloud
-project can still enable the **legacy** Places API this scraper targets — it has been closed
-to new projects since 2025-03-01, so the build rides one grandfathered key and a second client
-may be impossible to onboard — and whether anyone intends to do any of this. If the answer to
-the second is no, the right move is to write that in `REFERENCE.md`, mark the repo frozen, and
-pull it out of the daily rotation. A seventh identical review is worse than an honest
-"not maintained."
+The code is clean and readable — this is not a sloppy project. But it has a systematic defect:
+**every path that can fail silently writes a terminal value, and none of them has a recovery
+route.** `email_valid=False`, `email_status="bounced"` and `ScrapedArea.result_count=0` all
+mean both "we checked and the answer was no" and "we could not check", and in all three cases
+the only way back is editing SQLite by hand. Fixing the shape is cheaper than fixing the three
+instances.
+
+The larger question is unchanged and now overdue: seven reviews, fourteen weeks, no code. The
+legacy Places API question from `TODO.md` (closed to new Cloud projects since 2025-03-01, so
+this build rides one grandfathered key) decides whether any of this is maintenance or a
+rewrite, and it takes two minutes in the Cloud console. If nobody is going to answer it or do
+any of the work, the honest move is to mark the repo frozen and drop it out of the rotation.
